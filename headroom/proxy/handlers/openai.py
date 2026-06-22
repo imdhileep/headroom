@@ -2343,7 +2343,12 @@ class OpenAIHandlerMixin:
                             provider=self.anthropic_backend.name,
                             model=model,
                             original_tokens=original_tokens,
-                            optimized_tokens=total_input_tokens,
+                            # Log the proxy-side post-pipeline count (matches the
+                            # x-headroom-tokens-after header) so the logged row keeps
+                            # original - optimized == tokens_saved. total_input_tokens
+                            # (upstream prompt_tokens, a different tokenizer) is retained
+                            # below for cost/cache accounting only.
+                            optimized_tokens=optimized_tokens,
                             output_tokens=output_tokens,
                             tokens_saved=tokens_saved,
                             attempted_input_tokens=total_input_tokens + tokens_saved,
@@ -2656,7 +2661,12 @@ class OpenAIHandlerMixin:
                         provider="openai",
                         model=model,
                         original_tokens=original_tokens,
-                        optimized_tokens=total_input_tokens,
+                        # Log the proxy-side post-pipeline count (matches the
+                        # x-headroom-tokens-after header) so the logged row keeps
+                        # original - optimized == tokens_saved. total_input_tokens
+                        # (upstream prompt_tokens, a different tokenizer) is retained
+                        # below for cost/cache accounting only.
+                        optimized_tokens=optimized_tokens,
                         output_tokens=output_tokens,
                         tokens_saved=tokens_saved,
                         attempted_input_tokens=total_input_tokens + tokens_saved,
