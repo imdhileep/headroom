@@ -154,3 +154,88 @@ def test_no_raw_image_optimize_gate_in_handlers() -> None:
             "`if _image_decision.should_compress:`. See "
             "headroom/proxy/image_compression_decision.py for the pattern."
         )
+
+
+# ── Invariant: a handler RequestOutcome must not log the UPSTREAM prompt-token
+# ── count as the "optimized" (post-compression) token count ──
+
+
+def _handler_outcome_calls() -> list[tuple[Path, str, ast.Call]]:
+    """Every ``RequestOutcome(...)`` keyword-call inside a ``handle_*`` /
+    ``*_passthrough`` handler method, as (file, method_name, call_node)."""
+    calls: list[tuple[Path, str, ast.Call]] = []
+    for file_path in HANDLER_FILES:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+        for module_node in ast.walk(tree):
+            if not isinstance(module_node, ast.ClassDef):
+                continue
+            for class_node in module_node.body:
+                if not isinstance(class_node, ast.AsyncFunctionDef):
+                    continue
+                if not (
+                    class_node.name.startswith("handle_")
+                    or class_node.name.endswith("_passthrough")
+                ):
+                    continue
+                for sub_node in ast.walk(class_node):
+                    if (
+                        isinstance(sub_node, ast.Call)
+                        and isinstance(sub_node.func, ast.Name)
+                        and sub_node.func.id == "RequestOutcome"
+                    ):
+                        calls.append((file_path, class_node.name, sub_node))
+    return calls
+
+
+def _kwarg_value(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _is_name(node: ast.expr | None, ident: str) -> bool:
+    return isinstance(node, ast.Name) and node.id == ident
+
+
+def test_outcome_optimized_tokens_not_upstream_prompt_count() -> None:
+    """Regression guard: a handler RequestOutcome must not log the UPSTREAM
+    provider's prompt-token count (``total_input_tokens`` = OpenAI
+    ``usage.prompt_tokens`` / Gemini ``promptTokenCount``) as
+    ``optimized_tokens`` *while* ``original_tokens`` is the proxy's own
+    pre-compression count.
+
+    The response header ``x-headroom-tokens-after`` and the row's
+    ``tokens_saved`` / ``savings_pct`` use the proxy's post-pipeline
+    ``optimized_tokens`` — a different tokenizer than the upstream count.
+    Mixing the two bases on one row breaks the
+    ``input_tokens_original - input_tokens_optimized == tokens_saved``
+    invariant and makes ``/stats`` ``best_detail`` contradict the metering
+    headers (e.g. ``best_detail "3,395 -> 2,229"`` vs header ``1,073`` /
+    ``68.4%``; see ``fix(proxy): log proxy-side optimized tokens``).
+
+    A consistent passthrough where BOTH ``original_tokens`` and
+    ``optimized_tokens`` are ``total_input_tokens`` (so ``tokens_saved == 0``)
+    is allowed — that row's subtraction still holds.
+    """
+    offenders: list[tuple[str, str, int]] = []
+    for file_path, method_name, call in _handler_outcome_calls():
+        optimized = _kwarg_value(call, "optimized_tokens")
+        original = _kwarg_value(call, "original_tokens")
+        if _is_name(optimized, "total_input_tokens") and not _is_name(
+            original, "total_input_tokens"
+        ):
+            offenders.append((file_path.name, method_name, call.lineno))
+    if offenders:
+        formatted = "\n".join(f"  {f}:{ln}  {m}" for f, m, ln in offenders)
+        pytest.fail(
+            f"{len(offenders)} handler RequestOutcome site(s) log the upstream "
+            "prompt-token count (`total_input_tokens`) as `optimized_tokens` while "
+            "`original_tokens` is the proxy count:\n"
+            f"{formatted}\n\n"
+            "This breaks `input_tokens_original - input_tokens_optimized == "
+            "tokens_saved` and makes /stats best_detail contradict the "
+            "x-headroom-tokens-after header. Pass the proxy's post-pipeline "
+            "`optimized_tokens` (or a reconciled `effective_optimized_tokens`) "
+            "instead. See `fix(proxy): log proxy-side optimized tokens`."
+        )
